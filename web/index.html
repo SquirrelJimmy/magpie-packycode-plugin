@@ -22,6 +22,7 @@
       </div>
       <div class="masthead-tools">
         <span class="pill pill-quiet">本机只读服务</span>
+        <button id="modeSwitchButton" type="button" class="button button-quiet" hidden>切换模式</button>
         <button id="themeToggle" class="icon-button" type="button" aria-label="切换明暗主题" title="切换明暗主题">◐</button>
       </div>
     </header>
@@ -33,8 +34,31 @@
     </div>
 
     <main id="setupView" hidden>
+      <div class="mode-tabs" role="group" aria-label="选择用量查看模式">
+        <button id="setupQuickTab" class="mode-tab" type="button" aria-pressed="true">sk 快速模式</button>
+        <button id="setupConsoleTab" class="mode-tab" type="button" aria-pressed="false">完整控制台账本</button>
+      </div>
       <section class="setup-sheet">
-        <div class="setup-copy">
+        <div id="quickSetupCopy" class="setup-copy">
+          <p class="eyebrow">API KEY QUICK VIEW</p>
+          <h2>只填一个 sk- 就能看额度</h2>
+          <p class="lede">读取这个 API Key 的总额度、已用和剩余额度，适合快速查看单个令牌。它不读取账户钱包、按模型或消费日志。</p>
+          <dl class="hint-list">
+            <div>
+              <dt>01 · 复制推理 API Key</dt>
+              <dd>在 Magpie 的 PackyCode 供应商卡片中查看或复制以 <code>sk-</code> 开头的 API Key。</dd>
+            </div>
+            <div>
+              <dt>02 · 只读查询令牌额度</dt>
+              <dd>本机服务只请求 PackyCode 的令牌额度接口，只在保存或手动刷新时联网。</dd>
+            </div>
+            <div>
+              <dt>03 · 本地保存与缓存</dt>
+              <dd>Key 只保存在本机 Magpie 配置目录（权限 0600），不会回显；频繁刷新会被本机限速。</dd>
+            </div>
+          </dl>
+        </div>
+        <div id="consoleSetupCopy" class="setup-copy" hidden>
           <p class="eyebrow">连接控制台</p>
           <h2>把控制台的账本摊开来看</h2>
           <p class="lede">这个页面读取 PackyCode 控制台的账户余额和消费日志，展示所有客户端产生的模型消耗。它与 Magpie 的推理 API Key 分开管理。</p>
@@ -84,10 +108,34 @@
             <button id="setupCancel" type="button" class="button button-ghost" hidden>返回账本</button>
           </div>
         </form>
+        <form id="quickSetupForm" class="setup-form" novalidate hidden>
+          <div class="form-head">
+            <span class="stamp" aria-hidden="true">SK</span>
+            <div>
+              <h3 id="quickSetupTitle">sk 快速模式</h3>
+              <p id="quickSetupSubtitle">凭据只用于只读查询单个 API Key 的额度摘要</p>
+            </div>
+          </div>
+          <div id="quickSetupNotice" class="notice" hidden></div>
+          <label class="field" for="quickApiKey">
+            <span>PackyCode API Key</span>
+            <div class="secret-wrap">
+              <input id="quickApiKey" name="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-…" maxlength="4096" required>
+              <button id="toggleQuickKey" type="button" class="button button-quiet" aria-label="显示或隐藏 API Key">显示</button>
+            </div>
+          </label>
+          <p class="form-note">需要的是推理 <strong>API Key（sk-…）</strong>，不是控制台系统访问令牌；这里只展示该 Key 的额度摘要。</p>
+          <div id="quickSetupError" class="form-error" role="alert" hidden></div>
+          <div class="form-actions">
+            <button id="quickSetupSubmit" type="submit" class="button button-primary">验证并保存</button>
+            <button id="quickSetupCancel" type="button" class="button button-ghost" hidden>返回额度</button>
+          </div>
+        </form>
       </section>
     </main>
 
     <main id="dashboardView" hidden>
+      <div id="consoleDashboard">
       <section class="dashboard-top">
         <div class="account-line">
           <p class="eyebrow">CONNECTED ACCOUNT</p>
@@ -269,6 +317,99 @@
       <section class="method-note">
         <p><strong>口径说明</strong> 页面展示的是 PackyCode 控制台全客户端的实际扣费与模型日志，不保证等于 Magpie 本地用量，也无法归因到具体 Agent、会话或 Gateway Key。金额按 <code>quota ÷ 500000</code> 换算为美元；未返回的字段显示为“—”。</p>
       </section>
+      </div>
+
+      <div id="quickDashboard" hidden>
+        <section class="dashboard-top">
+          <div class="account-line">
+            <p class="eyebrow">API KEY QUICK VIEW</p>
+            <div class="account-meta">
+              <strong id="quickTokenName">—</strong>
+              <span class="dot" aria-hidden="true">·</span>
+              <span id="quickMaskedKey" class="mono">—</span>
+              <span id="quickUnlimitedBadge" class="pill" hidden>无限制</span>
+            </div>
+          </div>
+          <div class="toolbar">
+            <button id="quickRefreshButton" type="button" class="button button-primary">
+              <span class="refresh-glyph" aria-hidden="true">↻</span>
+              <span id="quickRefreshLabel">刷新额度</span>
+            </button>
+            <button id="quickSettingsButton" type="button" class="button button-ghost" aria-expanded="false" aria-controls="quickSettingsPanel">Key 与设置</button>
+          </div>
+        </section>
+
+        <section id="quickSettingsPanel" class="settings-panel" hidden>
+          <div>
+            <h3>API Key</h3>
+            <p>只保存在本机，用于只读查询这个 Key 的额度摘要。供应商 API Key 仍由 Magpie 管理。</p>
+          </div>
+          <div class="settings-actions">
+            <button id="editQuickButton" type="button" class="button button-ghost">更新 Key</button>
+            <button id="clearQuickButton" type="button" class="button button-danger-ghost">清除本机 Key</button>
+          </div>
+          <p class="settings-meta">控制台地址 <span id="quickConsoleBase" class="mono">—</span> · 手动刷新最短间隔 30 秒</p>
+        </section>
+
+        <div id="quickErrorBanner" class="banner banner-error" role="alert" hidden>
+          <div>
+            <strong>额度暂时没有更新</strong>
+            <p id="quickErrorBannerText"></p>
+          </div>
+          <button id="quickErrorRetryButton" type="button" class="button button-quiet">重试</button>
+        </div>
+        <div id="quickWarningList" class="warning-list" hidden></div>
+
+        <section class="balance-band" aria-label="令牌额度">
+          <div class="balance-main">
+            <p class="eyebrow">剩余额度 / AVAILABLE</p>
+            <p class="balance-number" id="quickAvailableUsd">—</p>
+            <p class="balance-sub" id="quickAvailableQuota">—</p>
+          </div>
+          <dl class="balance-facts">
+            <div>
+              <dt>本期已用</dt>
+              <dd id="quickPeriodUsedUsd">—</dd>
+            </div>
+            <div>
+              <dt>总限额</dt>
+              <dd id="quickGrantedUsd">—</dd>
+            </div>
+            <div>
+              <dt>累计已用</dt>
+              <dd id="quickTotalUsedUsd">—</dd>
+            </div>
+          </dl>
+        </section>
+
+        <section class="sheet quick-summary-sheet">
+          <header class="sheet-head">
+            <div>
+              <p class="eyebrow">TOKEN QUOTA</p>
+              <h2>令牌额度摘要</h2>
+            </div>
+            <p class="sheet-note">金额按 quota ÷ 500000 换算为美元</p>
+          </header>
+          <div class="quota-progress" role="img" aria-label="剩余额度比例">
+            <span id="quickQuotaBar"></span>
+          </div>
+          <dl class="quick-facts">
+            <div>
+              <dt>剩余比例</dt>
+              <dd id="quickRemainingRatio">—</dd>
+            </div>
+            <div>
+              <dt>额度获取时间</dt>
+              <dd id="quickFetchedAt">—</dd>
+            </div>
+            <div>
+              <dt>过期时间</dt>
+              <dd id="quickExpiresAt">—</dd>
+            </div>
+          </dl>
+          <p class="method-note">此模式只查询该 API Key 的额度摘要，不读取账户钱包余额、按模型用量或消费日志。</p>
+        </section>
+      </div>
     </main>
 
     <footer class="colophon">

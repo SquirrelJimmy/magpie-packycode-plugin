@@ -4,6 +4,7 @@ import { dirname, join, basename } from "node:path"
 
 export const ACCOUNT_FILE = "packycode-usage-account.json"
 export const CACHE_FILE = "packycode-usage-cache.json"
+export const QUICK_FILE = "packycode-usage-quick.json"
 export const STORE_SCHEMA_VERSION = 1
 
 async function readJsonSafe(filePath) {
@@ -47,14 +48,34 @@ export function validateAccountRecord(value) {
   return { consoleBase, userId, systemToken }
 }
 
+export function validateQuickRecord(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  const consoleBase = typeof value.consoleBase === "string" ? value.consoleBase.replace(/\/+$/, "") : ""
+  const apiKey = typeof value.apiKey === "string" ? value.apiKey.trim() : ""
+  if (!consoleBase || !/^https?:\/\//.test(consoleBase)) return null
+  if (!apiKey.startsWith("sk-") || apiKey.length < 4 || /[\s\r\n]/.test(apiKey)) return null
+  const usage = value.usage && typeof value.usage === "object" && !Array.isArray(value.usage) ? value.usage : null
+  return {
+    apiKey,
+    consoleBase,
+    savedAt: typeof value.savedAt === "string" ? value.savedAt : null,
+    fetchedAt: typeof value.fetchedAt === "number" ? value.fetchedAt : 0,
+    lastAttemptAt: typeof value.lastAttemptAt === "number" ? value.lastAttemptAt : 0,
+    rateLimitedUntil: typeof value.rateLimitedUntil === "number" ? value.rateLimitedUntil : 0,
+    usage,
+  }
+}
+
 export function createStore(configDir) {
   const accountPath = join(configDir, ACCOUNT_FILE)
   const cachePath = join(configDir, CACHE_FILE)
+  const quickPath = join(configDir, QUICK_FILE)
 
   return {
     configDir,
     accountPath,
     cachePath,
+    quickPath,
 
     async loadAccount() {
       const raw = await readJsonSafe(accountPath)
@@ -114,6 +135,27 @@ export function createStore(configDir) {
 
     async clearCache() {
       await rm(cachePath, { force: true })
+    },
+
+    async loadQuick() {
+      const raw = await readJsonSafe(quickPath)
+      if (!raw || raw.schemaVersion !== STORE_SCHEMA_VERSION) return null
+      return validateQuickRecord(raw)
+    },
+
+    async saveQuick(record) {
+      const quick = validateQuickRecord(record)
+      if (!quick) throw new Error("PackyCode API Key 格式无效")
+      const stored = {
+        schemaVersion: STORE_SCHEMA_VERSION,
+        ...quick,
+      }
+      await atomicWriteJson(quickPath, stored, { mode: 0o600 })
+      return quick
+    },
+
+    async clearQuick() {
+      await rm(quickPath, { force: true })
     },
   }
 }

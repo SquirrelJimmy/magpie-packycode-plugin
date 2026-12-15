@@ -405,6 +405,7 @@ test("port conflicts report EADDRINUSE without affecting an existing service", a
     sleepImpl: async () => {},
     now: () => FIXED_CLOCK,
     listenPortOverride: startedA.port,
+    listenRetryMaxAttempts: 0,
   })
   t.after(() => serviceB.stop())
   const startedB = await serviceB.start()
@@ -414,4 +415,48 @@ test("port conflicts report EADDRINUSE without affecting an existing service", a
   const response = await apiRequest(startedA.port, serviceA.getInfo().token, "/api/bootstrap")
   assert.equal(response.status, 200)
   assert.equal(response.json.configured, false)
+})
+
+test("a conflicting port retries locally and starts after the previous listener exits", async (t) => {
+  const dirA = await makeTempDir(t)
+  const dirB = await makeTempDir(t)
+  const state = { selfMode: "ok", logMode: "ok", selfCalls: 0, logCalls: 0 }
+  const serviceA = createUsageService({
+    options: TEST_OPTIONS,
+    env: TEST_ENV,
+    configDir: dirA,
+    fetchImpl: makeFetch(state),
+    sleepImpl: async () => {},
+    now: () => FIXED_CLOCK,
+    listenPortOverride: 0,
+  })
+  const startedA = await serviceA.start()
+  t.after(() => serviceA.stop())
+  assert.equal(startedA.started, true)
+
+  const serviceB = createUsageService({
+    options: TEST_OPTIONS,
+    env: TEST_ENV,
+    configDir: dirB,
+    fetchImpl: makeFetch(state),
+    now: () => FIXED_CLOCK,
+    listenPortOverride: startedA.port,
+    listenRetryDelayMs: 10,
+    listenRetryMaxAttempts: 50,
+  })
+  t.after(() => serviceB.stop())
+  const startingB = serviceB.start()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(serviceB.getInfo().started, false)
+  await serviceA.stop()
+  const startedB = await startingB
+  assert.equal(startedB.started, true)
+  assert.equal(startedB.port, startedA.port)
+  assert.equal(serviceB.getInfo().started, true)
+
+  const response = await apiRequest(startedB.port, serviceB.getInfo().token, "/api/bootstrap")
+  assert.equal(response.status, 200)
+  assert.equal(response.json.configured, false)
+  assert.equal(state.selfCalls, 0)
+  assert.equal(state.logCalls, 0)
 })

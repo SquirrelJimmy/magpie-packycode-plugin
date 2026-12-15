@@ -5,14 +5,20 @@ import { fileURLToPath } from "node:url"
 import {
   effectiveTimeZone,
   endpointsFromEnv,
+  MIN_FORCE_SYNC_INTERVAL_MS,
   normalizeOptions,
+  RATE_LIMIT_COOLDOWN_MS,
   resolveConfigDir,
+  SERVICE_BIND_RETRY_DELAY_MS,
+  SERVICE_BIND_RETRY_MAX_ATTEMPTS,
+  TOKEN_CACHE_TTL_MS,
 } from "./config.mjs"
 import {
   PackyError,
   abortError,
   createConsoleClient,
   createRequestGate,
+  fetchTokenUsage,
   sleep,
 } from "./packy-client.mjs"
 import { createLedger } from "./ledger.mjs"
@@ -177,6 +183,8 @@ export function createUsageService({
   sleepImpl = sleep,
   now = Date.now,
   listenPortOverride,
+  listenRetryDelayMs = SERVICE_BIND_RETRY_DELAY_MS,
+  listenRetryMaxAttempts = SERVICE_BIND_RETRY_MAX_ATTEMPTS,
   roots,
 } = {}) {
   const normalized = normalizeOptions(options)
@@ -188,6 +196,7 @@ export function createUsageService({
   const requestGate = createRequestGate({ now, sleepImpl })
   let account = null
   let ledger = null
+  let quickRecord = null
   let server = null
   let actualPort = null
   let started = false
@@ -215,17 +224,63 @@ export function createUsageService({
   async function ensureInit() {
     if (!initPromise) {
       initPromise = (async () => {
-        const loaded = await store.loadAccount()
+        const [loaded, loadedQuick] = await Promise.all([
+          store.loadAccount(),
+          store.loadQuick(),
+        ])
         if (loaded) {
           account = loaded
           ledger = createLedgerFor(loaded)
         }
+        if (loadedQuick) quickRecord = loadedQuick
       })().catch(() => {
         account = null
         ledger = null
+        quickRecord = null
       })
     }
     await initPromise
+  }
+
+  function maskApiKey(apiKey) {
+    if (!apiKey) return null
+    if (apiKey.length <= 8) return `${apiKey.slice(0, 3)}••••`
+    return `${apiKey.slice(0, 3)}••••${apiKey.slice(-4)}`
+  }
+
+  function publicQuick(record, warnings = []) {
+    const nowMs = now()
+    const list = []
+    if (record?.rateLimitedUntil > nowMs) {
+      const seconds = Math.max(1, Math.ceil((record.rateLimitedUntil - nowMs) / 1000))
+      list.push({
+        scope: "sync",
+        message: `PackyCode 已触发限流（HTTP 429），已暂停刷新约 ${seconds} 秒，当前显示本地缓存。`,
+      })
+    } else if (record?.fetchedAt && nowMs - record.fetchedAt >= TOKEN_CACHE_TTL_MS) {
+      list.push({ scope: "sync", message: "当前显示的是本地缓存额度，数据可能已过期。" })
+    }
+    return {
+      configured: Boolean(record?.apiKey),
+      maskedKey: maskApiKey(record?.apiKey),
+      consoleBase: record?.consoleBase || endpoints.consoleBase,
+      savedAt: record?.savedAt || null,
+      fetchedAt: record?.fetchedAt || null,
+      stale: Boolean(record?.fetchedAt && nowMs - record.fetchedAt >= TOKEN_CACHE_TTL_MS),
+      rateLimitedUntil: record?.rateLimitedUntil || 0,
+      usage: record?.usage || null,
+      warnings: [...list, ...warnings],
+    }
+  }
+
+  function quickThrottleWarning(record) {
+    if (!record?.lastAttemptAt) return []
+    const remaining = MIN_FORCE_SYNC_INTERVAL_MS - (now() - record.lastAttemptAt)
+    if (remaining <= 0) return []
+    return [{
+      scope: "sync",
+      message: `刷新间隔过短，本次使用本地缓存，请在约 ${Math.max(1, Math.ceil(remaining / 1000))} 秒后再试。`,
+    }]
   }
 
   async function requireLedger() {
@@ -336,7 +391,7 @@ export function createUsageService({
         return
       }
       await ensureInit()
-      sendJson(res, 200, {
+      const bootstrap = {
         configured: Boolean(account),
         account: publicAccount(account),
         consoleBase: account?.consoleBase || endpoints.consoleBase,
@@ -347,7 +402,155 @@ export function createUsageService({
         },
         ranges: [1, 7, 30],
         version: VERSION,
+      }
+      if (quickRecord) bootstrap.quick = publicQuick(quickRecord)
+      sendJson(res, 200, bootstrap)
+      return
+    }
+
+    if (pathname === "/api/quick") {
+      if (method === "GET") {
+        await ensureInit()
+        sendJson(res, 200, { ok: true, ...publicQuick(quickRecord) })
+        return
+      }
+      if (method === "PUT") {
+        const body = await readJsonBody(req)
+        const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : ""
+        if (!/^sk-\S+$/.test(apiKey)) {
+          throw new HttpError(400, "请输入以 sk- 开头的 PackyCode API Key。", "invalid_api_key")
+        }
+        let result
+        await enqueueMutation(async () => {
+          await ensureInit()
+          const sameKey = quickRecord?.apiKey === apiKey
+          if (sameKey && quickRecord.rateLimitedUntil > now()) {
+            result = publicQuick(quickRecord)
+            return
+          }
+          if (sameKey) {
+            const throttle = quickThrottleWarning(quickRecord)
+            if (throttle.length) {
+              result = publicQuick(quickRecord, throttle)
+              return
+            }
+          }
+          const consoleBase = quickRecord?.consoleBase || endpoints.consoleBase
+          try {
+            const usage = await fetchTokenUsage({
+              apiKey,
+              consoleBase,
+              fetchImpl,
+              sleepImpl,
+              now,
+              gate: requestGate,
+              signal: lifecycle.signal,
+              maxRetries: 1,
+            })
+            const savedAt = sameKey && quickRecord.savedAt
+              ? quickRecord.savedAt
+              : new Date(now()).toISOString()
+            const attemptedAt = now()
+            quickRecord = await store.saveQuick({
+              apiKey,
+              consoleBase,
+              savedAt,
+              fetchedAt: attemptedAt,
+              lastAttemptAt: attemptedAt,
+              rateLimitedUntil: 0,
+              usage,
+            })
+            result = publicQuick(quickRecord)
+          } catch (error) {
+            if (sameKey && error instanceof PackyError && error.kind === "rate_limit") {
+              const attemptedAt = now()
+              const until = attemptedAt + Math.max(error.retryAfterMs || 0, RATE_LIMIT_COOLDOWN_MS)
+              quickRecord = await store.saveQuick({
+                ...quickRecord,
+                lastAttemptAt: attemptedAt,
+                rateLimitedUntil: until,
+              })
+              result = publicQuick(quickRecord)
+              return
+            }
+            throw error
+          }
+        })
+        sendJson(res, 200, { ok: true, ...result })
+        return
+      }
+      if (method === "DELETE") {
+        await enqueueMutation(async () => {
+          await ensureInit()
+          await store.clearQuick()
+          quickRecord = null
+        })
+        sendJson(res, 200, { ok: true, configured: false })
+        return
+      }
+      sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET, PUT, DELETE" })
+      return
+    }
+
+    if (pathname === "/api/quick/sync") {
+      if (method !== "POST") {
+        sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" })
+        return
+      }
+      let result
+      await enqueueMutation(async () => {
+        await ensureInit()
+        if (!quickRecord?.apiKey) {
+          throw new HttpError(409, "尚未配置 PackyCode API Key。", "not_configured")
+        }
+        if (quickRecord.rateLimitedUntil > now()) {
+          result = publicQuick(quickRecord)
+          return
+        }
+        const throttle = quickThrottleWarning(quickRecord)
+        if (throttle.length) {
+          result = publicQuick(quickRecord, throttle)
+          return
+        }
+        const attemptedAt = now()
+        const previous = quickRecord
+        try {
+          const usage = await fetchTokenUsage({
+            apiKey: quickRecord.apiKey,
+            consoleBase: quickRecord.consoleBase,
+            fetchImpl,
+            sleepImpl,
+            now,
+            gate: requestGate,
+            signal: lifecycle.signal,
+            maxRetries: 1,
+          })
+          quickRecord = await store.saveQuick({
+            ...quickRecord,
+            usage,
+            fetchedAt: attemptedAt,
+            lastAttemptAt: attemptedAt,
+            rateLimitedUntil: 0,
+          })
+          result = publicQuick(quickRecord)
+        } catch (error) {
+          const rateLimited = error instanceof PackyError && error.kind === "rate_limit"
+          const until = rateLimited
+            ? attemptedAt + Math.max(error.retryAfterMs || 0, RATE_LIMIT_COOLDOWN_MS)
+            : previous.rateLimitedUntil
+          quickRecord = await store.saveQuick({
+            ...previous,
+            lastAttemptAt: attemptedAt,
+            rateLimitedUntil: until,
+          })
+          if (rateLimited && previous.usage) {
+            result = publicQuick(quickRecord)
+            return
+          }
+          throw error
+        }
       })
+      sendJson(res, 200, { ok: true, ...result })
       return
     }
 
@@ -465,7 +668,29 @@ export function createUsageService({
 
   function start() {
     if (startPromise) return startPromise
-    startPromise = new Promise((resolve) => {
+    startPromise = (async () => {
+      let conflicts = 0
+      for (;;) {
+        if (lifecycle.signal.aborted) return { started: false, reason: "stopped" }
+        const result = await listenOnce()
+        if (result.started || result.reason !== "EADDRINUSE") return result
+        if (conflicts >= listenRetryMaxAttempts) {
+          console.warn(`[packycode] 本机用量页面端口 ${listenPortOverride ?? normalized.port} 持续被占用，已停止重试。`)
+          return result
+        }
+        conflicts += 1
+        try {
+          await sleepImpl(listenRetryDelayMs, lifecycle.signal)
+        } catch {
+          return { started: false, reason: "stopped" }
+        }
+      }
+    })()
+    return startPromise
+  }
+
+  function listenOnce() {
+    return new Promise((resolve) => {
       const httpServer = createServer((req, res) => {
         applySecurityHeaders(res, actualPort ?? normalized.port)
         handleRequest(req, res).catch((error) => handleFailure(res, error))
@@ -475,7 +700,6 @@ export function createUsageService({
         httpServer.removeListener("listening", onListening)
         server = null
         if (error?.code === "EADDRINUSE") {
-          console.warn(`[packycode] 本机用量页面端口 ${listenPortOverride ?? normalized.port} 已被占用，供应商功能不受影响。`)
           resolve({ started: false, reason: "EADDRINUSE" })
         } else {
           console.warn("[packycode] 本机用量页面服务未能启动，供应商功能不受影响。")
@@ -492,7 +716,6 @@ export function createUsageService({
       httpServer.once("listening", onListening)
       httpServer.listen(listenPortOverride ?? normalized.port, "127.0.0.1")
     })
-    return startPromise
   }
 
   async function stop() {

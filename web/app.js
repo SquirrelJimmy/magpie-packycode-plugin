@@ -2,6 +2,8 @@
   "use strict"
 
   const $ = (id) => document.getElementById(id)
+  const QUOTA_PER_USD = 500000
+  const MODE_PREF_KEY = "packycode-usage-mode"
   const els = {
     loadingView: $("loadingView"),
     loadingText: $("loadingText"),
@@ -19,6 +21,47 @@
     setupCancel: $("setupCancel"),
     setupError: $("setupError"),
     themeToggle: $("themeToggle"),
+    modeSwitchButton: $("modeSwitchButton"),
+    setupQuickTab: $("setupQuickTab"),
+    setupConsoleTab: $("setupConsoleTab"),
+    quickSetupCopy: $("quickSetupCopy"),
+    consoleSetupCopy: $("consoleSetupCopy"),
+    consoleSetupForm: $("setupForm"),
+    quickSetupForm: $("quickSetupForm"),
+    quickSetupTitle: $("quickSetupTitle"),
+    quickSetupSubtitle: $("quickSetupSubtitle"),
+    quickSetupNotice: $("quickSetupNotice"),
+    quickApiKey: $("quickApiKey"),
+    toggleQuickKey: $("toggleQuickKey"),
+    quickSetupSubmit: $("quickSetupSubmit"),
+    quickSetupCancel: $("quickSetupCancel"),
+    quickSetupError: $("quickSetupError"),
+    consoleDashboard: $("consoleDashboard"),
+    quickDashboard: $("quickDashboard"),
+    quickTokenName: $("quickTokenName"),
+    quickMaskedKey: $("quickMaskedKey"),
+    quickUnlimitedBadge: $("quickUnlimitedBadge"),
+    quickRefreshButton: $("quickRefreshButton"),
+    quickRefreshLabel: $("quickRefreshLabel"),
+    quickSettingsButton: $("quickSettingsButton"),
+    quickSettingsPanel: $("quickSettingsPanel"),
+    editQuickButton: $("editQuickButton"),
+    clearQuickButton: $("clearQuickButton"),
+    quickConsoleBase: $("quickConsoleBase"),
+    quickErrorBanner: $("quickErrorBanner"),
+    quickErrorBannerText: $("quickErrorBannerText"),
+    quickErrorRetryButton: $("quickErrorRetryButton"),
+    quickWarningList: $("quickWarningList"),
+    quickAvailableUsd: $("quickAvailableUsd"),
+    quickAvailableQuota: $("quickAvailableQuota"),
+    quickPeriodUsedUsd: $("quickPeriodUsedUsd"),
+    quickGrantedUsd: $("quickGrantedUsd"),
+    quickTotalUsedUsd: $("quickTotalUsedUsd"),
+    quickQuotaBar: $("quickQuotaBar"),
+    quickQuotaProgress: document.querySelector(".quota-progress"),
+    quickRemainingRatio: $("quickRemainingRatio"),
+    quickFetchedAt: $("quickFetchedAt"),
+    quickExpiresAt: $("quickExpiresAt"),
     accountUser: $("accountUser"),
     accountBase: $("accountBase"),
     accountGroup: $("accountGroup"),
@@ -61,12 +104,17 @@
     configured: false,
     account: null,
     consoleBase: "",
+    quick: null,
+    quickConfigured: false,
+    quickLoadingSeq: 0,
+    setupMode: "quick",
+    setupEditing: false,
+    pageMode: "console",
     options: { timezone: "" },
     range: 1,
     overview: null,
     overviewSeq: 0,
     modelSort: "cost",
-    setupEditing: false,
     toastTimer: null,
     theme: "light",
   }
@@ -141,6 +189,7 @@
       const error = new Error(message)
       error.status = response.status
       error.code = data && typeof data.code === "string" ? data.code : "request_failed"
+      error.data = data
       throw error
     }
     return data
@@ -215,6 +264,144 @@
     els.loadingView.classList.remove("is-error")
     els.setupView.hidden = view !== "setup"
     els.dashboardView.hidden = view !== "dashboard"
+    els.modeSwitchButton.hidden = view !== "dashboard"
+    if (view === "dashboard") applyPageMode()
+  }
+
+  function applyPageMode() {
+    const quick = state.pageMode === "quick"
+    els.consoleDashboard.hidden = quick
+    els.quickDashboard.hidden = !quick
+    els.dashboardView.dataset.mode = state.pageMode
+    els.modeSwitchButton.textContent = quick ? "切到控制台账本" : "切到 sk 快速模式"
+    if (quick) renderQuick()
+  }
+
+  function saveModePreference(mode) {
+    try {
+      window.localStorage.setItem(MODE_PREF_KEY, mode)
+    } catch {
+      /* localStorage may be unavailable in restricted webviews */
+    }
+  }
+
+  function readModePreference() {
+    try {
+      const value = window.localStorage.getItem(MODE_PREF_KEY)
+      return value === "quick" || value === "console" ? value : ""
+    } catch {
+      return ""
+    }
+  }
+
+  function showQuickError(message) {
+    els.quickErrorBannerText.textContent = message
+    els.quickErrorBanner.hidden = false
+  }
+
+  function hideQuickError() {
+    els.quickErrorBanner.hidden = true
+    els.quickErrorBannerText.textContent = ""
+  }
+
+  function showQuickSetupError(message) {
+    els.quickSetupError.textContent = message
+    els.quickSetupError.hidden = false
+  }
+
+  function hideQuickSetupError() {
+    els.quickSetupError.hidden = true
+    els.quickSetupError.textContent = ""
+  }
+
+  function setQuickSetupBusy(busy) {
+    els.quickSetupSubmit.disabled = busy
+    els.quickSetupSubmit.textContent = busy ? "正在向 PackyCode 验证…" : "验证并保存"
+    els.quickApiKey.disabled = busy
+    els.toggleQuickKey.disabled = busy
+    els.quickSetupCancel.disabled = busy
+  }
+
+  function syncSetupMode() {
+    const quick = state.setupMode === "quick"
+    els.setupQuickTab.setAttribute("aria-pressed", String(quick))
+    els.setupConsoleTab.setAttribute("aria-pressed", String(!quick))
+    els.quickSetupCopy.hidden = !quick
+    els.consoleSetupCopy.hidden = quick
+    els.consoleSetupForm.hidden = quick
+    els.quickSetupForm.hidden = !quick
+    els.setupCancel.hidden = !(state.setupEditing && (state.configured || state.quickConfigured))
+    els.quickSetupCancel.hidden = !(state.setupEditing && state.quickConfigured)
+  }
+
+  function numberOrNull(value) {
+    return typeof value === "number" && Number.isFinite(value) ? value : null
+  }
+
+  function formatQuota(value) {
+    return value === null ? "—" : formatInt(value)
+  }
+
+  function renderQuick() {
+    const quick = state.quick || {}
+    const usage = quick.usage || null
+    els.quickMaskedKey.textContent = quick.maskedKey || "—"
+    els.quickConsoleBase.textContent = quick.consoleBase || state.consoleBase || "—"
+    els.quickTokenName.textContent = usage && usage.name ? usage.name : "PackyCode API Key"
+    const unlimited = Boolean(usage && usage.unlimited)
+    els.quickUnlimitedBadge.hidden = !unlimited
+
+    const available = usage ? numberOrNull(usage.totalAvailable) : null
+    const granted = usage ? numberOrNull(usage.totalGranted) : null
+    const totalUsed = usage ? numberOrNull(usage.totalUsed) : null
+    const periodUsed = granted !== null && available !== null ? Math.max(granted - available, 0) : null
+
+    els.quickAvailableUsd.textContent = unlimited
+      ? "无限制"
+      : available === null ? "—" : formatUsd(available / QUOTA_PER_USD)
+    els.quickAvailableQuota.textContent = !usage
+      ? "尚未查询额度"
+      : unlimited
+        ? "该 API Key 未设置总额度上限"
+        : available === null
+          ? "PackyCode 未返回可用额度"
+          : `${formatQuota(available)} quota · 按 500000 quota = $1 换算`
+    els.quickPeriodUsedUsd.textContent = unlimited
+      ? "—"
+      : periodUsed === null ? "—" : formatUsd(periodUsed / QUOTA_PER_USD)
+    els.quickGrantedUsd.textContent = unlimited
+      ? "无限制"
+      : granted === null ? "—" : formatUsd(granted / QUOTA_PER_USD)
+    els.quickTotalUsedUsd.textContent = totalUsed === null ? "—" : formatUsd(totalUsed / QUOTA_PER_USD)
+
+    let ratio = null
+    if (!unlimited && granted !== null && granted > 0 && available !== null) {
+      ratio = Math.max(0, Math.min(100, (available / granted) * 100))
+    }
+    els.quickQuotaProgress.classList.toggle("is-unlimited", unlimited)
+    els.quickQuotaBar.style.width = unlimited ? "100%" : ratio === null ? "0%" : `${ratio}%`
+    els.quickRemainingRatio.textContent = unlimited
+      ? "无限制"
+      : ratio === null ? "—" : `${ratio.toFixed(1)}%`
+    els.quickFetchedAt.textContent = quick.fetchedAt
+      ? `${formatFullTime(quick.fetchedAt)}${quick.stale ? " · 已过期缓存" : ""}`
+      : "—"
+    els.quickExpiresAt.textContent = usage && usage.expiresAt
+      ? formatFullTime(usage.expiresAt)
+      : usage ? "永不过期或未返回" : "—"
+
+    els.quickWarningList.replaceChildren()
+    const warnings = Array.isArray(quick.warnings) ? quick.warnings : []
+    els.quickWarningList.hidden = warnings.length === 0
+    for (const warning of warnings) {
+      els.quickWarningList.append(h("p", { class: "warning-item" }, warning.message || String(warning)))
+    }
+  }
+
+  function setQuickLoading(loading) {
+    els.quickRefreshButton.disabled = loading
+    els.quickRefreshLabel.textContent = loading ? "刷新中…" : "刷新额度"
+    els.quickDashboard.setAttribute("aria-busy", String(loading))
   }
 
   function showLoading(text) {
@@ -274,14 +461,21 @@
     els.setupCancel.disabled = busy
   }
 
-  function openSetup({ editing = false, userId = "" } = {}) {
+  function openSetup({ editing = false, userId = "", mode = "quick" } = {}) {
     state.setupEditing = editing
+    state.setupMode = mode === "console" ? "console" : "quick"
     hideSetupError()
+    hideQuickSetupError()
     setSetupBusy(false)
+    setQuickSetupBusy(false)
     els.setupForm.reset()
+    els.quickSetupForm.reset()
     els.systemToken.type = "password"
     els.toggleToken.textContent = "显示"
     els.toggleToken.setAttribute("aria-label", "显示或隐藏系统访问令牌")
+    els.quickApiKey.type = "password"
+    els.toggleQuickKey.textContent = "显示"
+    els.toggleQuickKey.setAttribute("aria-label", "显示或隐藏 PackyCode API Key")
     els.setupTitle.textContent = editing ? "更新控制台凭据" : "首次配置"
     els.setupSubtitle.textContent = editing
       ? "验证成功后才替换当前凭据"
@@ -290,11 +484,23 @@
     els.setupNotice.textContent = editing
       ? "验证成功前，现有凭据与缓存保持可用。"
       : ""
-    els.setupCancel.hidden = !editing
+    els.quickSetupTitle.textContent = editing ? "更新 PackyCode API Key" : "快速查看 API Key 额度"
+    els.quickSetupSubtitle.textContent = editing
+      ? "验证成功后才替换当前 API Key"
+      : "粘贴 Magpie 中使用的 PackyCode API Key，只读查询该 Key 的额度"
+    els.quickSetupNotice.hidden = !editing
+    els.quickSetupNotice.textContent = editing
+      ? "验证成功前，现有 API Key 与额度缓存保持可用。"
+      : ""
     if (editing && userId) els.userId.value = String(userId)
+    syncSetupMode()
     showView("setup")
     window.setTimeout(() => {
-      ;(editing ? els.systemToken : els.userId).focus()
+      if (state.setupMode === "quick") {
+        els.quickApiKey.focus()
+      } else {
+        ;(editing ? els.systemToken : els.userId).focus()
+      }
     }, 30)
   }
 
@@ -312,25 +518,72 @@
 
   async function loadBootstrap() {
     hideDashboardError()
+    hideQuickError()
     showLoading("正在打开账本…")
     try {
       const info = await request("api/bootstrap")
       state.configured = Boolean(info.configured)
       state.account = info.account || null
       state.consoleBase = info.consoleBase || "https://www.packyapi.ai"
+      state.quick = info.quick || null
+      state.quickConfigured = Boolean(info.quick && info.quick.configured)
       state.options = info.options || { timezone: "" }
       els.retentionLabel.textContent = String(state.options.retentionDays ?? 90)
       els.timezoneLabel.textContent = state.options.timezone || "—"
-      if (!state.configured) {
+      const preferred = readModePreference()
+      if (preferred === "quick" && state.quickConfigured) {
+        state.pageMode = "quick"
+      } else if (preferred === "console" && state.configured) {
+        state.pageMode = "console"
+      } else if (!state.configured && state.quickConfigured) {
+        state.pageMode = "quick"
+      } else if (!state.quickConfigured && state.configured) {
+        state.pageMode = "console"
+      } else {
+        state.pageMode = "quick"
+      }
+      if (!state.configured && !state.quickConfigured) {
         state.overview = null
-        openSetup({ editing: false })
+        openSetup({ editing: false, mode: "quick" })
         return
       }
       showView("dashboard")
       syncRangeTabs()
-      await loadOverview(state.range, { force: false })
+      if (state.pageMode === "quick") {
+        await loadQuick()
+      } else {
+        await loadOverview(state.range, { force: false })
+      }
     } catch (error) {
       showFatal(friendlyError(error))
+    }
+  }
+
+  async function loadQuick({ force = false } = {}) {
+    if (!state.quickConfigured) return
+    const seq = ++state.quickLoadingSeq
+    setQuickLoading(true)
+    hideQuickError()
+    try {
+      const data = force
+        ? await request("api/quick/sync", { method: "POST", body: {} })
+        : await request("api/quick")
+      if (seq !== state.quickLoadingSeq) return
+      state.quick = data
+      state.quickConfigured = Boolean(data && data.configured)
+      renderQuick()
+      if (force) {
+        const warnings = Array.isArray(data && data.warnings) ? data.warnings : []
+        const syncWarning = warnings.find((item) => item && item.scope === "sync")
+        if (syncWarning) showToast(syncWarning.message)
+      }
+    } catch (error) {
+      if (seq !== state.quickLoadingSeq) return
+      const message = friendlyError(error)
+      showQuickError(message)
+      if (force) showToast("这次额度刷新没有完成，仍保留上一次读取的结果。")
+    } finally {
+      if (seq === state.quickLoadingSeq) setQuickLoading(false)
     }
   }
 
@@ -752,10 +1005,12 @@
     })
 
     els.setupCancel.addEventListener("click", () => {
-      if (!state.configured) return
+      if (!state.configured && !state.quickConfigured) return
       hideSetupError()
       showView("dashboard")
-      if (!state.overview) loadOverview(state.range, { force: false })
+      if (state.pageMode === "console" && state.configured && !state.overview) {
+        loadOverview(state.range, { force: false })
+      }
     })
 
     els.refreshButton.addEventListener("click", () => {
@@ -774,7 +1029,7 @@
       els.settingsButton.setAttribute("aria-expanded", "false")
       els.settingsButton.textContent = "凭据与设置"
       const account = (state.overview && state.overview.account) || state.account || {}
-      openSetup({ editing: true, userId: account.userId || "" })
+      openSetup({ editing: true, userId: account.userId || "", mode: "console" })
     })
 
     els.clearAccountButton.addEventListener("click", async () => {
@@ -816,6 +1071,127 @@
       state.modelSort = els.modelSort.value
       if (state.overview) {
         renderModelTable(state.overview.byModel || [], state.overview.totals || {})
+      }
+    })
+
+    els.modeSwitchButton.addEventListener("click", async () => {
+      if (state.pageMode === "quick") {
+        if (!state.configured) {
+          openSetup({ editing: state.quickConfigured, mode: "console" })
+          return
+        }
+        state.pageMode = "console"
+        saveModePreference("console")
+        applyPageMode()
+        syncRangeTabs()
+        if (!state.overview) await loadOverview(state.range, { force: false })
+        return
+      }
+      if (!state.quickConfigured) {
+        openSetup({ editing: state.configured, mode: "quick" })
+        return
+      }
+      state.pageMode = "quick"
+      saveModePreference("quick")
+      applyPageMode()
+      await loadQuick()
+    })
+
+    els.setupQuickTab.addEventListener("click", () => {
+      state.setupMode = "quick"
+      hideQuickSetupError()
+      hideSetupError()
+      syncSetupMode()
+      els.quickApiKey.focus()
+    })
+
+    els.setupConsoleTab.addEventListener("click", () => {
+      state.setupMode = "console"
+      hideQuickSetupError()
+      hideSetupError()
+      syncSetupMode()
+      ;(state.setupEditing ? els.systemToken : els.userId).focus()
+    })
+
+    els.toggleQuickKey.addEventListener("click", () => {
+      const show = els.quickApiKey.type === "password"
+      els.quickApiKey.type = show ? "text" : "password"
+      els.toggleQuickKey.textContent = show ? "隐藏" : "显示"
+      els.toggleQuickKey.setAttribute("aria-label", show ? "隐藏 PackyCode API Key" : "显示 PackyCode API Key")
+    })
+
+    els.quickSetupForm.addEventListener("submit", async (event) => {
+      event.preventDefault()
+      hideQuickSetupError()
+      const apiKey = els.quickApiKey.value.trim()
+      if (!/^sk-\S+$/.test(apiKey)) {
+        showQuickSetupError("请输入以 sk- 开头的 PackyCode API Key，且不要包含空白字符。")
+        els.quickApiKey.focus()
+        return
+      }
+      setQuickSetupBusy(true)
+      try {
+        await request("api/quick", { method: "PUT", body: { apiKey } })
+        els.quickApiKey.value = ""
+        state.pageMode = "quick"
+        saveModePreference("quick")
+        showToast("API Key 已验证并保存。")
+        await loadBootstrap()
+      } catch (error) {
+        showQuickSetupError(friendlyError(error))
+      } finally {
+        setQuickSetupBusy(false)
+      }
+    })
+
+    els.quickSetupCancel.addEventListener("click", () => {
+      if (!state.quickConfigured) return
+      hideQuickSetupError()
+      showView("dashboard")
+      if (state.pageMode === "quick") renderQuick()
+    })
+
+    els.quickRefreshButton.addEventListener("click", () => {
+      loadQuick({ force: true })
+    })
+
+    els.quickErrorRetryButton.addEventListener("click", () => {
+      loadQuick({ force: true })
+    })
+
+    els.quickSettingsButton.addEventListener("click", () => {
+      const opening = els.quickSettingsPanel.hidden
+      els.quickSettingsPanel.hidden = !opening
+      els.quickSettingsButton.setAttribute("aria-expanded", String(opening))
+      els.quickSettingsButton.textContent = opening ? "收起设置" : "Key 与设置"
+    })
+
+    els.editQuickButton.addEventListener("click", () => {
+      els.quickSettingsPanel.hidden = true
+      els.quickSettingsButton.setAttribute("aria-expanded", "false")
+      els.quickSettingsButton.textContent = "Key 与设置"
+      openSetup({ editing: true, mode: "quick" })
+    })
+
+    els.clearQuickButton.addEventListener("click", async () => {
+      const confirmed = window.confirm(
+        "移除本机保存的 PackyCode API Key 与额度缓存？\n\n这不会删除 Magpie 中的 API Key，也不会影响已配置的控制台账本凭据。",
+      )
+      if (!confirmed) return
+      els.clearQuickButton.disabled = true
+      try {
+        await request("api/quick", { method: "DELETE" })
+        state.quick = null
+        state.quickConfigured = false
+        els.quickSettingsPanel.hidden = true
+        els.quickSettingsButton.setAttribute("aria-expanded", "false")
+        els.quickSettingsButton.textContent = "Key 与设置"
+        showToast("已移除本机 API Key 与额度缓存。")
+        await loadBootstrap()
+      } catch (error) {
+        showQuickError(friendlyError(error))
+      } finally {
+        els.clearQuickButton.disabled = false
       }
     })
   }
