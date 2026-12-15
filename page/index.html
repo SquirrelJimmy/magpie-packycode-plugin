@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="refresh" content="8;url=http://127.0.0.1:3928/">
+  <title>PackyCode 用量</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <style>
+    html, body { margin: 0; min-height: 100%; background: #f3ecde; color: #221d15; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; }
+    body { display: grid; place-items: center; min-height: 100vh; }
+    .boot { display: grid; justify-items: center; gap: 14px; padding: 32px; text-align: center; max-width: 460px; }
+    .mark { display: block; width: 58px; height: 58px; border-radius: 14px; box-shadow: 6px 6px 0 #e9dfcc; }
+    .boot p { margin: 0; line-height: 1.6; }
+    .hint { color: #6f6452; font-size: 13px; }
+    .hint a { color: #a84213; }
+    @media (prefers-color-scheme: dark) {
+      html, body { background: #16130f; color: #f0e8d8; }
+      .mark { box-shadow: 6px 6px 0 #221d16; }
+      .hint { color: #a89b86; }
+      .hint a { color: #ff9c62; }
+    }
+  </style>
+</head>
+<body>
+  <div class="boot">
+    <img class="mark" src="icon.svg" alt="" width="58" height="58">
+    <p>正在打开 PackyCode 用量账本…</p>
+    <p class="hint">若页面没有自动跳转，<a id="manualLink" href="http://127.0.0.1:3928/">点此打开本机账本</a>。</p>
+  </div>
+  <script src="_magpie/bridge.js"></script>
+  <script src="boot.js"></script>
+</body>
+</html>

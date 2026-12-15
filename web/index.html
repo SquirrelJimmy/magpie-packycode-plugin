@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="packy-token" content="__PACKY_TOKEN__">
+  <meta name="color-scheme" content="light dark">
+  <title>PackyCode 用量账本</title>
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./app.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <div class="page-shell">
+    <header class="masthead">
+      <div class="brand">
+        <img class="brand-mark" src="./icon.svg" width="45" height="45" alt="">
+        <div class="brand-copy">
+          <p class="eyebrow">PACKYCODE / CONSOLE LEDGER</p>
+          <h1>PackyCode 用量账本</h1>
+        </div>
+      </div>
+      <div class="masthead-tools">
+        <span class="pill pill-quiet">本机只读服务</span>
+        <button id="themeToggle" class="icon-button" type="button" aria-label="切换明暗主题" title="切换明暗主题">◐</button>
+      </div>
+    </header>
+
+    <div id="loadingView" class="loading-view" role="status">
+      <span class="spinner" aria-hidden="true"></span>
+      <span id="loadingText">正在打开账本…</span>
+      <button id="reloadButton" class="button button-ghost" type="button" hidden>重新载入</button>
+    </div>
+
+    <main id="setupView" hidden>
+      <section class="setup-sheet">
+        <div class="setup-copy">
+          <p class="eyebrow">连接控制台</p>
+          <h2>把控制台的账本摊开来看</h2>
+          <p class="lede">这个页面读取 PackyCode 控制台的账户余额和消费日志，展示所有客户端产生的模型消耗。它与 Magpie 的推理 API Key 分开管理。</p>
+          <div class="site-notice" role="note">
+            <strong>公告 · 网站地址更新</strong>
+            <p>网站访问地址已更改为 <a href="https://packyapi.net" target="_blank" rel="noopener noreferrer">packyapi.net</a> 与 <a href="https://packyapi.ai" target="_blank" rel="noopener noreferrer">packyapi.ai</a>。两者均不再支持中国大陆直接访问，账户、余额与服务数据不受影响。API 接入地址：<code>https://cf.api.fan</code> 或 <code>https://slb-v1.api.fan</code>。</p>
+          </div>
+          <dl class="hint-list">
+            <div>
+              <dt>01 · 生成系统访问令牌</dt>
+              <dd>打开 <a href="https://packyapi.ai" target="_blank" rel="noopener noreferrer">packyapi.ai</a> 或 <a href="https://packyapi.net" target="_blank" rel="noopener noreferrer">packyapi.net</a>（会跳转到控制台），进入「个人设置 → 安全设置」，生成系统访问令牌。</dd>
+            </div>
+            <div>
+              <dt>02 · 找到用户 ID</dt>
+              <dd>用户 ID 是个人设置页顶部的数字，不是推理 API Key。</dd>
+            </div>
+            <div>
+              <dt>03 · 在这里验证并保存</dt>
+              <dd>令牌只保存在本机 Magpie 配置目录（权限 0600），不会回显在页面，也不会写入日志。</dd>
+            </div>
+          </dl>
+        </div>
+        <form id="setupForm" class="setup-form" novalidate>
+          <div class="form-head">
+            <span class="stamp" aria-hidden="true">LOCAL</span>
+            <div>
+              <h3 id="setupTitle">首次配置</h3>
+              <p id="setupSubtitle">凭据只用于只读查询控制台账本</p>
+            </div>
+          </div>
+          <div id="setupNotice" class="notice" hidden></div>
+          <label class="field" for="userId">
+            <span>PackyCode 用户 ID</span>
+            <input id="userId" name="userId" type="text" inputmode="numeric" autocomplete="off" placeholder="例如 12345" maxlength="20" required>
+          </label>
+          <label class="field" for="systemToken">
+            <span>系统访问令牌</span>
+            <div class="secret-wrap">
+              <input id="systemToken" name="systemToken" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴个人设置中的系统访问令牌" maxlength="4096" required>
+              <button id="toggleToken" type="button" class="button button-quiet" aria-label="显示或隐藏系统访问令牌">显示</button>
+            </div>
+          </label>
+          <p class="form-note">需要的是控制台的<strong>系统访问令牌 + 用户 ID</strong>，不是推理 API Key（sk-…）。推理 Key 请在 Magpie 的供应商卡片中登录。</p>
+          <div id="setupError" class="form-error" role="alert" hidden></div>
+          <div class="form-actions">
+            <button id="setupSubmit" type="submit" class="button button-primary">验证并保存</button>
+            <button id="setupCancel" type="button" class="button button-ghost" hidden>返回账本</button>
+          </div>
+        </form>
+      </section>
+    </main>
+
+    <main id="dashboardView" hidden>
+      <section class="dashboard-top">
+        <div class="account-line">
+          <p class="eyebrow">CONNECTED ACCOUNT</p>
+          <div class="account-meta">
+            <strong id="accountUser">—</strong>
+            <span class="dot" aria-hidden="true">·</span>
+            <span id="accountBase" class="mono">—</span>
+            <span id="accountGroup" class="pill" hidden></span>
+          </div>
+        </div>
+        <div class="toolbar">
+          <button id="refreshButton" type="button" class="button button-primary">
+            <span class="refresh-glyph" aria-hidden="true">↻</span>
+            <span id="refreshLabel">刷新账本</span>
+          </button>
+          <button id="settingsButton" type="button" class="button button-ghost" aria-expanded="false" aria-controls="settingsPanel">凭据与设置</button>
+        </div>
+      </section>
+
+      <section id="settingsPanel" class="settings-panel" hidden>
+        <div>
+          <h3>控制台凭据</h3>
+          <p>凭据只保存在本机，用于读取余额与消费日志。供应商 API Key 由 Magpie 单独管理。</p>
+        </div>
+        <div class="settings-actions">
+          <button id="editAccountButton" type="button" class="button button-ghost">更新凭据</button>
+          <button id="clearAccountButton" type="button" class="button button-danger-ghost">清除本机凭据</button>
+        </div>
+        <p class="settings-meta">本机缓存保留 <span id="retentionLabel">90</span> 天 · 时区 <span id="timezoneLabel">—</span></p>
+      </section>
+
+      <div id="errorBanner" class="banner banner-error" role="alert" hidden>
+        <div>
+          <strong>账本暂时没有更新</strong>
+          <p id="errorBannerText"></p>
+        </div>
+        <button id="errorRetryButton" type="button" class="button button-quiet">重试</button>
+      </div>
+      <div id="warningList" class="warning-list" hidden></div>
+
+      <section class="balance-band" aria-label="账户余额">
+        <div class="balance-main">
+          <p class="eyebrow">账户余额 / ACCOUNT BALANCE</p>
+          <p class="balance-number" id="balanceUsd">—</p>
+          <p class="balance-sub">钱包余额，由 PackyCode 控制台提供</p>
+        </div>
+        <dl class="balance-facts">
+          <div>
+            <dt>累计已用</dt>
+            <dd id="usedUsd">—</dd>
+          </div>
+          <div>
+            <dt>请求数（账户）</dt>
+            <dd id="accountRequests">—</dd>
+          </div>
+          <div>
+            <dt>余额更新时间</dt>
+            <dd id="balanceUpdated">—</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="controls-band">
+        <div class="range-tabs" role="group" aria-label="统计范围">
+          <button class="range-tab" data-range="1" type="button" aria-pressed="true">今日</button>
+          <button class="range-tab" data-range="7" type="button" aria-pressed="false">近 7 天</button>
+          <button class="range-tab" data-range="30" type="button" aria-pressed="false">近 30 天</button>
+        </div>
+        <div class="book-meta">
+          <span id="rangeCoverage">—</span>
+          <span class="dot" aria-hidden="true">·</span>
+          <span id="lastSync">—</span>
+          <span id="partialBadge" class="pill pill-warn" hidden>部分数据</span>
+        </div>
+      </section>
+
+      <div id="dashboardLoading" class="load-line" role="status" hidden>
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="dashboardLoadingText">正在整理账本…</span>
+      </div>
+
+      <section class="metrics-grid" id="metricsGrid" aria-label="汇总指标"></section>
+
+      <section class="sheet chart-sheet">
+        <header class="sheet-head">
+          <div>
+            <p class="eyebrow">DAILY SPEND</p>
+            <h2>每日消耗</h2>
+          </div>
+          <p class="sheet-note" id="chartNote">按自然日归集的实际扣费</p>
+        </header>
+        <div id="dailyChart" class="chart-box"></div>
+      </section>
+
+      <div class="two-col">
+        <section class="sheet table-sheet">
+          <header class="sheet-head">
+            <div>
+              <p class="eyebrow">BY MODEL</p>
+              <h2>模型消耗</h2>
+            </div>
+            <div class="sort-control">
+              <label for="modelSort">排序</label>
+              <select id="modelSort">
+                <option value="cost">按费用</option>
+                <option value="calls">按调用</option>
+                <option value="tokens">按 tokens</option>
+              </select>
+            </div>
+          </header>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">模型</th>
+                  <th scope="col" class="num">调用</th>
+                  <th scope="col" class="num">tokens</th>
+                  <th scope="col" class="num">费用</th>
+                  <th scope="col" class="share-col">占比</th>
+                </tr>
+              </thead>
+              <tbody id="modelRows"></tbody>
+            </table>
+          </div>
+          <div id="modelEmpty" class="empty-state" hidden>这个范围内还没有模型消费记录。</div>
+        </section>
+
+        <section class="sheet table-sheet">
+          <header class="sheet-head">
+            <div>
+              <p class="eyebrow">BY TOKEN</p>
+              <h2>按 PackyCode 令牌归因</h2>
+            </div>
+            <p class="sheet-note">控制台内各令牌的消耗</p>
+          </header>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">令牌名</th>
+                  <th scope="col" class="num">调用</th>
+                  <th scope="col" class="num">费用</th>
+                  <th scope="col" class="share-col">占比</th>
+                </tr>
+              </thead>
+              <tbody id="tokenRows"></tbody>
+            </table>
+          </div>
+          <div id="tokenEmpty" class="empty-state" hidden>还没有令牌维度的消费记录。</div>
+        </section>
+      </div>
+
+      <section class="sheet table-sheet recent-sheet">
+        <header class="sheet-head">
+          <div>
+            <p class="eyebrow">RECENT CONSUMPTION</p>
+            <h2>最近消费</h2>
+          </div>
+          <p class="sheet-note">最近 30 条日志 · 金额为控制台实际扣费</p>
+        </header>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">时间</th>
+                <th scope="col">模型</th>
+                <th scope="col">令牌</th>
+                <th scope="col" class="num">输入 / 输出</th>
+                <th scope="col" class="num">缓存</th>
+                <th scope="col" class="num">费用</th>
+              </tr>
+            </thead>
+            <tbody id="recentRows"></tbody>
+          </table>
+        </div>
+        <div id="recentEmpty" class="empty-state" hidden>暂无消费记录。</div>
+      </section>
+
+      <section class="method-note">
+        <p><strong>口径说明</strong> 页面展示的是 PackyCode 控制台全客户端的实际扣费与模型日志，不保证等于 Magpie 本地用量，也无法归因到具体 Agent、会话或 Gateway Key。金额按 <code>quota ÷ 500000</code> 换算为美元；未返回的字段显示为“—”。</p>
+      </section>
+    </main>
+
+    <footer class="colophon">
+      <span>PackyCode 本机插件 · 零外部依赖</span>
+      <span>数据来自 PackyCode 控制台 · 不向第三方服务发送数据</span>
+    </footer>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </div>
+</body>
+</html>
