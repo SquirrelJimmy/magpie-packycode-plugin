@@ -237,9 +237,10 @@ test("usage service enforces boundaries, validates account input and serves ledg
   assert.equal(rateFailure.status, 429)
   assert.equal(rateFailure.json.code, "rate_limit")
   assert.equal(rateFailure.headers["retry-after"], "1")
-  assert.equal(state.selfCalls, 4)
+  assert.equal(state.selfCalls, 1)
   assert.equal((await apiRequest(port, token, "/api/bootstrap")).json.configured, false)
 
+  clock += 60_000
   state.selfMode = "ok"
   state.selfCalls = 0
   const saved = await apiRequest(port, token, "/api/account", { method: "PUT", body: validBody })
@@ -263,33 +264,50 @@ test("usage service enforces boundaries, validates account input and serves ledg
 
   state.selfCalls = 0
   state.logCalls = 0
-  const overview = await apiRequest(port, token, "/api/overview?range=1")
-  assert.equal(overview.status, 200)
-  assert.equal(overview.json.configured, true)
-  assert.equal(overview.json.account.balanceUsd, 10)
-  assert.equal(overview.json.account.usedUsd, 2)
-  assert.equal(overview.json.account.group, "vip")
-  assert.equal(overview.json.totals.calls, 1)
-  assert.equal(overview.json.totals.quotaUsd, 1)
-  assert.equal(overview.json.totals.cacheReadTokens, 10)
-  assert.equal(overview.json.daily[0].date, "2026-01-05")
-  assert.equal(overview.json.byModel[0].model, "claude-sonnet-4")
-  assert.equal(overview.text.includes(secret), false)
+  const emptyOverview = await apiRequest(port, token, "/api/overview?range=1")
+  assert.equal(emptyOverview.status, 200)
+  assert.equal(emptyOverview.json.configured, true)
+  assert.equal(emptyOverview.json.totals.calls, 0)
+  assert.equal(emptyOverview.json.warnings.length, 1)
+  assert.equal(state.selfCalls, 0)
+  assert.equal(state.logCalls, 0)
+
+  const synced = await apiRequest(port, token, "/api/sync", { method: "POST", body: { rangeDays: 1 } })
+  assert.equal(synced.status, 200)
+  assert.equal(synced.json.syncedAt, clock)
+  assert.equal(synced.json.account.balanceUsd, 10)
+  assert.equal(synced.json.account.usedUsd, 2)
+  assert.equal(synced.json.account.group, "vip")
+  assert.equal(synced.json.totals.calls, 1)
+  assert.equal(synced.json.totals.quotaUsd, 1)
+  assert.equal(synced.json.totals.cacheReadTokens, 10)
+  assert.equal(synced.json.daily[0].date, "2026-01-05")
+  assert.equal(synced.json.byModel[0].model, "claude-sonnet-4")
+  assert.equal(synced.json.partial, false)
+  assert.equal(synced.text.includes(secret), false)
+  assert.equal(state.selfCalls, 1)
+  assert.equal(state.logCalls, 1)
+
+  const throttled = await apiRequest(port, token, "/api/sync", {
+    method: "POST",
+    body: { rangeDays: 1, force: true },
+  })
+  assert.equal(throttled.status, 200)
+  assert.equal(throttled.json.syncedAt, clock)
+  assert.ok(throttled.json.warnings.some((warning) => warning.scope === "sync"))
   assert.equal(state.selfCalls, 1)
   assert.equal(state.logCalls, 1)
 
   const overviewAgain = await apiRequest(port, token, "/api/overview?range=1")
   assert.equal(overviewAgain.status, 200)
-  assert.equal(state.selfCalls, 2)
+  assert.equal(overviewAgain.json.totals.calls, 1)
+  assert.equal(state.selfCalls, 1)
   assert.equal(state.logCalls, 1)
 
   clock += 61_000
-  const synced = await apiRequest(port, token, "/api/sync", { method: "POST", body: { rangeDays: 1 } })
-  assert.equal(synced.status, 200)
-  assert.equal(synced.json.syncedAt, clock)
-  assert.equal(synced.json.totals.calls, 1)
-  assert.equal(synced.json.totals.quotaUsd, 1)
-  assert.equal(synced.json.partial, false)
+  const syncedAgain = await apiRequest(port, token, "/api/sync", { method: "POST", body: { rangeDays: 1 } })
+  assert.equal(syncedAgain.status, 200)
+  assert.equal(syncedAgain.json.syncedAt, clock)
   assert.equal(state.logCalls, 2)
 
   const invalidSyncRange = await apiRequest(port, token, "/api/sync", { method: "POST", body: { rangeDays: 0 } })
@@ -327,8 +345,15 @@ test("usage service enforces boundaries, validates account input and serves ledg
 
   const freshOverview = await apiRequest(port, token, "/api/overview?range=1")
   assert.equal(freshOverview.status, 200)
-  assert.equal(freshOverview.json.account.userId, "43")
-  assert.equal(freshOverview.json.totals.calls, 1)
+  assert.equal(freshOverview.json.account, null)
+  assert.equal(freshOverview.json.totals.calls, 0)
+  const freshSync = await apiRequest(port, token, "/api/sync", {
+    method: "POST",
+    body: { rangeDays: 1, force: true },
+  })
+  assert.equal(freshSync.status, 200)
+  assert.equal(freshSync.json.account.userId, "43")
+  assert.equal(freshSync.json.totals.calls, 1)
   const logCallsBeforeFailure = state.logCalls
   state.logMode = "server"
   clock += 61_000

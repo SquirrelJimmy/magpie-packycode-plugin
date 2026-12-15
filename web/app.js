@@ -420,7 +420,7 @@
     const items = []
     for (const warning of Array.isArray(data.warnings) ? data.warnings : []) {
       if (!warning || !warning.message) continue
-      const scope = warning.scope === "account" ? "账户" : "日志"
+      const scope = warning.scope === "account" ? "账户" : warning.scope === "sync" ? "同步" : "日志"
       const prefix = warning.date ? `${warning.date} · ${scope}` : scope
       items.push(`${prefix}：${warning.message}`)
     }

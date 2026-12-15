@@ -1,4 +1,11 @@
-import { QUOTA_PER_USD } from "./config.mjs"
+import {
+  ACCOUNT_CACHE_TTL_MS,
+  MIN_FORCE_SYNC_INTERVAL_MS,
+  PAST_DAY_CACHE_TTL_MS,
+  QUOTA_PER_USD,
+  RATE_LIMIT_COOLDOWN_MS,
+  TODAY_CACHE_TTL_MS,
+} from "./config.mjs"
 import {
   PackyError,
   abortError,
@@ -514,9 +521,13 @@ export function createLedger({
   now = Date.now,
   fetchImpl = fetch,
   sleepImpl = sleep,
-  concurrency = 2,
-  todayTtlMs = 60 * 1000,
-  pastTtlMs = 24 * 60 * 60 * 1000,
+  concurrency = 1,
+  todayTtlMs = TODAY_CACHE_TTL_MS,
+  pastTtlMs = PAST_DAY_CACHE_TTL_MS,
+  accountTtlMs = ACCOUNT_CACHE_TTL_MS,
+  minForceIntervalMs = MIN_FORCE_SYNC_INTERVAL_MS,
+  rateLimitCooldownMs = RATE_LIMIT_COOLDOWN_MS,
+  gate = null,
   client = null,
 }) {
   const consoleClient = client || createConsoleClient({
@@ -525,6 +536,9 @@ export function createLedger({
     systemToken: account.systemToken,
     fetchImpl,
     sleepImpl,
+    now,
+    gate,
+    rateLimitCooldownMs,
   })
   const configuredIdentity = { userId: account.userId, consoleBase: account.consoleBase }
   let cache = null
@@ -533,6 +547,7 @@ export function createLedger({
   let controller = new AbortController()
   let closed = false
   let inFlightOverview = new Map()
+  let lastForceAt = 0
 
   function ensureOpen() {
     if (closed || controller.signal.aborted) throw abortError(controller.signal)
@@ -551,6 +566,7 @@ export function createLedger({
       }
       existing.days = days
       existing.recent = mergeRecent(existing.recent, [], 30)
+      existing.rateLimitedUntil = Number(existing.rateLimitedUntil) > 0 ? Number(existing.rateLimitedUntil) : 0
       cache = existing
     } else {
       cache = {
@@ -560,13 +576,14 @@ export function createLedger({
         updatedAt: now(),
         days: {},
         recent: [],
+        rateLimitedUntil: 0,
       }
     }
     loaded = true
     return cache
   }
 
-  async function computeOverview({ rangeDays = 1, force = false } = {}) {
+  async function computeOverview({ rangeDays = 1, force = false, cacheOnly = false } = {}) {
     ensureOpen()
     await ensureCache()
     const current = now()
@@ -576,35 +593,109 @@ export function createLedger({
     const cutoff = addDays(endDate, -(retentionDays - 1))
     const warnings = []
     let dirty = false
+    let dataDirty = false
     let account = cache.account ? { ...cache.account, ...configuredIdentity } : null
     let accountStale = false
+    let rateLimitedUntil = Number(cache.rateLimitedUntil) || 0
 
-    try {
-      const self = await consoleClient.getSelf(controller.signal)
-      account = { ...self, ...configuredIdentity, fetchedAt: now() }
-      cache.account = account
-      dirty = true
-    } catch (error) {
-      if (controller.signal.aborted) throw abortError(controller.signal)
-      accountStale = true
+    const cooldownActive = () => now() < rateLimitedUntil
+    const rateLimitWarning = (scope) => ({
+      scope,
+      message: `PackyCode 控制台触发限流（HTTP 429），已暂停同步至 ${new Date(rateLimitedUntil).toISOString()}，当前显示本地缓存数据。`,
+      at: now(),
+    })
+    const enterCooldown = (error) => {
+      if (error) {
+        const wait = Math.max(Number(error.retryAfterMs) || 0, rateLimitCooldownMs)
+        const until = Math.max(rateLimitedUntil, now() + wait)
+        if (until !== rateLimitedUntil) {
+          rateLimitedUntil = until
+          cache.rateLimitedUntil = until
+          dirty = true
+        }
+      }
+      return rateLimitedUntil
+    }
+
+    let effectiveForce = false
+    let forceThrottled = false
+    if (!cacheOnly && force) {
+      if (current - lastForceAt >= minForceIntervalMs) {
+        effectiveForce = true
+        lastForceAt = current
+      } else {
+        forceThrottled = true
+        const waitSeconds = Math.max(1, Math.ceil((minForceIntervalMs - (current - lastForceAt)) / 1000))
+        warnings.push({
+          scope: "sync",
+          message: `刷新间隔过短，本次使用本地缓存，请在约 ${waitSeconds} 秒后再试。`,
+          at: current,
+        })
+      }
+    }
+
+    const accountAge = account ? now() - (Number(account.fetchedAt) || 0) : Infinity
+    const accountWantsRefresh = !account || effectiveForce || accountAge >= accountTtlMs
+    if (!cacheOnly) {
+      if (cooldownActive()) {
+        if (accountWantsRefresh) {
+          accountStale = true
+          warnings.push(rateLimitWarning("account"))
+        }
+      } else if (accountWantsRefresh) {
+        try {
+          const self = await consoleClient.getSelf(controller.signal)
+          account = { ...self, ...configuredIdentity, fetchedAt: now() }
+          cache.account = account
+          dirty = true
+          dataDirty = true
+        } catch (error) {
+          if (controller.signal.aborted) throw abortError(controller.signal)
+          accountStale = true
+          if (error instanceof PackyError && error.kind === "rate_limit") {
+            enterCooldown(error)
+            warnings.push(rateLimitWarning("account"))
+          } else {
+            warnings.push({
+              scope: "account",
+              message: error?.message || "账户余额查询失败，请稍后重试。",
+              at: now(),
+            })
+          }
+        }
+      }
+    }
+
+    let needsRefresh = []
+    if (!cacheOnly) {
+      for (const date of dates) {
+        const bucket = cache.days[date]
+        const age = now() - (Number(bucket?.fetchedAt) || 0)
+        if (date === endDate) {
+          if (effectiveForce || !bucket || age >= todayTtlMs) needsRefresh.push(date)
+        } else if (!bucket || age >= pastTtlMs) {
+          needsRefresh.push(date)
+        }
+      }
+      if (cooldownActive()) {
+        if (needsRefresh.length > 0) warnings.push(rateLimitWarning("logs"))
+        needsRefresh = []
+      }
+    } else if (!account && Object.keys(cache.days).length === 0) {
       warnings.push({
         scope: "account",
-        message: error?.message || "账户余额查询失败，请稍后重试。",
+        message: "暂无本地缓存数据，请点击「刷新账本」手动同步。",
         at: now(),
       })
     }
-
-    const needsRefresh = []
-    for (const date of dates) {
-      const bucket = cache.days[date]
-      const ttl = date === endDate ? todayTtlMs : pastTtlMs
-      if (force || !bucket || now() - (Number(bucket.fetchedAt) || 0) >= ttl) needsRefresh.push(date)
-    }
+    if (cacheOnly && cooldownActive()) warnings.push(rateLimitWarning("sync"))
 
     const transientBuckets = new Map()
     const recentIncoming = []
-    await mapWithConcurrency(needsRefresh, Math.max(1, Math.min(concurrency, 4)), async (date) => {
+    let rateLimitWarned = false
+    await mapWithConcurrency(needsRefresh, Math.max(1, Math.min(concurrency, 2)), async (date) => {
       ensureOpen()
+      if (cooldownActive()) return
       try {
         const result = await syncDay({
           client: consoleClient,
@@ -617,20 +708,29 @@ export function createLedger({
         else transientBuckets.set(date, result.bucket)
         recentIncoming.push(...result.recent)
         dirty = true
+        dataDirty = true
       } catch (error) {
         if (controller.signal.aborted) throw abortError(controller.signal)
-        warnings.push({
-          scope: "logs",
-          date,
-          message: error?.message || "消费日志查询失败，请稍后重试。",
-          at: now(),
-        })
+        if (error instanceof PackyError && error.kind === "rate_limit") {
+          enterCooldown(error)
+          if (!rateLimitWarned) {
+            rateLimitWarned = true
+            warnings.push(rateLimitWarning("logs"))
+          }
+        } else {
+          warnings.push({
+            scope: "logs",
+            date,
+            message: error?.message || "消费日志查询失败，请稍后重试。",
+            at: now(),
+          })
+        }
       }
     })
 
     if (dirty) {
       if (recentIncoming.length) cache.recent = mergeRecent(cache.recent, recentIncoming, 30)
-      cache.updatedAt = now()
+      if (dataDirty) cache.updatedAt = now()
       await store.saveCache(cache)
     }
 
@@ -666,11 +766,11 @@ export function createLedger({
   }
 
   return {
-    async overview({ rangeDays = 1, force = false } = {}) {
+    async overview({ rangeDays = 1, force = false, cacheOnly = false } = {}) {
       ensureOpen()
-      const key = String(rangeDays)
+      const key = `${rangeDays}:${cacheOnly ? "cache" : force ? "force" : "auto"}`
       if (inFlightOverview.has(key)) return inFlightOverview.get(key)
-      const pending = exclusive(() => computeOverview({ rangeDays, force })).finally(() => {
+      const pending = exclusive(() => computeOverview({ rangeDays, force, cacheOnly })).finally(() => {
         inFlightOverview.delete(key)
       })
       inFlightOverview.set(key, pending)

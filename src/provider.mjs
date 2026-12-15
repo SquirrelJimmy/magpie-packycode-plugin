@@ -21,7 +21,7 @@ import {
   normalizePricing,
   pricingIntersectsAccount,
 } from "./catalog.mjs"
-import { PackyError, fetchTokenUsage, sleep } from "./packy-client.mjs"
+import { PackyError, createRequestGate, fetchTokenUsage, sleep } from "./packy-client.mjs"
 
 let bundledSnapshot
 
@@ -104,12 +104,19 @@ export function createProviderRuntime({
   tokenMaxRetries = 1,
   tokenRetryDelays = [500],
   tokenMaxRetryAfterMs = 10000,
+  gate = null,
+  rateLimitCooldownMs,
 } = {}) {
   const { consoleBase, inferenceBase } = endpointsFromEnv(env)
   const baseCatalog = buildCatalog(snapshot, inferenceBase)
   let pricingCache = null
   const tokenCache = new Map()
   const inFlightUsage = new Map()
+  const requestGate = gate || createRequestGate({
+    now,
+    sleepImpl,
+    ...(rateLimitCooldownMs === undefined ? {} : { rateLimitCooldownMs }),
+  })
 
   async function getLivePricing() {
     const current = now()
@@ -211,6 +218,8 @@ export function createProviderRuntime({
       maxRetries: tokenMaxRetries,
       retryDelays: tokenRetryDelays,
       maxRetryAfterMs: tokenMaxRetryAfterMs,
+      now,
+      gate: requestGate,
     })
     return buildTokenUsageResult(parsed)
   }

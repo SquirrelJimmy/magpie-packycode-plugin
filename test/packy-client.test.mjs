@@ -4,6 +4,7 @@ import {
   PackyError,
   classifyResponse,
   createConsoleClient,
+  createRequestGate,
   fetchJsonWithRetry,
   fetchTokenUsage,
   parseRetryAfterMs,
@@ -82,7 +83,7 @@ test("classifyResponse distinguishes rate limits, auth failures, challenges, ser
   assert.equal(payload.data.quota, 10)
 })
 
-test("fetchJsonWithRetry retries transient errors, honours Retry-After and never retries auth failures", async () => {
+test("fetchJsonWithRetry retries transient errors and never retries 429 or auth failures", async () => {
   const sleeps = []
   let attempts = 0
   const flakyFetch = async () => {
@@ -141,20 +142,22 @@ test("fetchJsonWithRetry retries transient errors, honours Retry-After and never
 
   let retryAfterAttempts = 0
   const retryAfterSleeps = []
-  const recovered = await fetchJsonWithRetry({
-    url: "https://console.test/api/user/self",
-    headers: {},
-    fetchImpl: async () => {
-      retryAfterAttempts += 1
-      if (retryAfterAttempts === 1) return jsonResponse(429, {}, { "retry-after": "2" })
-      return jsonResponse(200, { success: true })
-    },
-    sleepImpl: async (ms) => retryAfterSleeps.push(ms),
-    maxRetries: 1,
-    maxRetryAfterMs: 5000,
-  })
-  assert.equal(recovered.success, true)
-  assert.deepEqual(retryAfterSleeps, [2000])
+  await assert.rejects(
+    fetchJsonWithRetry({
+      url: "https://console.test/api/user/self",
+      headers: {},
+      fetchImpl: async () => {
+        retryAfterAttempts += 1
+        return jsonResponse(429, {}, { "retry-after": "2" })
+      },
+      sleepImpl: async (ms) => retryAfterSleeps.push(ms),
+      maxRetries: 1,
+      maxRetryAfterMs: 5000,
+    }),
+    (error) => error.kind === "rate_limit" && error.retryAfterMs === 2000,
+  )
+  assert.equal(retryAfterAttempts, 1)
+  assert.deepEqual(retryAfterSleeps, [])
 })
 
 test("fetchJsonWithRetry respects an aborted signal without issuing a request", async () => {
@@ -322,4 +325,53 @@ test("sleep resolves after its delay and rejects immediately when aborted", asyn
   const controller = new AbortController()
   controller.abort()
   await assert.rejects(sleep(50, controller.signal), (error) => error.name === "AbortError")
+})
+
+test("createRequestGate serializes concurrent tasks, spaces them and fails fast during 429 cooldown", async () => {
+  let clock = 1000
+  let active = 0
+  let maxActive = 0
+  const sleeps = []
+  const gate = createRequestGate({
+    now: () => clock,
+    minIntervalMs: 500,
+    rateLimitCooldownMs: 60_000,
+    sleepImpl: async (ms) => {
+      sleeps.push(ms)
+      clock += ms
+    },
+  })
+  async function runTask(mode) {
+    active += 1
+    maxActive = Math.max(maxActive, active)
+    await Promise.resolve()
+    active -= 1
+    if (mode === "limit") {
+      clock += 100
+      throw new PackyError("HTTP 429", { kind: "rate_limit", status: 429, retryAfterMs: 1000 })
+    }
+    return clock
+  }
+  const first = gate.schedule(() => runTask("ok"))
+  const second = gate.schedule(() => runTask("ok"))
+  const third = gate.schedule(() => runTask("limit"))
+  assert.equal(await first, 1000)
+  assert.equal(await second, 1500)
+  await assert.rejects(third, (error) => error.kind === "rate_limit")
+  assert.equal(maxActive, 1)
+  assert.deepEqual(sleeps, [500, 500])
+
+  const beforeCooldown = clock
+  let calledDuringCooldown = false
+  await assert.rejects(
+    gate.schedule(() => {
+      calledDuringCooldown = true
+    }),
+    (error) => error.kind === "rate_limit" && error.status === 429 && /HTTP 429/.test(error.message),
+  )
+  assert.equal(calledDuringCooldown, false)
+  assert.equal(clock, beforeCooldown)
+
+  clock += 60_000
+  assert.equal(await gate.schedule(() => runTask("ok")), clock)
 })

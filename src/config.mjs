@@ -23,10 +23,14 @@ export const ACCOUNT_REMARK_MAX_LENGTH = 32
 
 export const TOKEN_USAGE_TIMEOUT_MS = 8000
 export const CONSOLE_TIMEOUT_MS = 8000
-export const TOKEN_CACHE_TTL_MS = 60 * 1000
+export const TOKEN_CACHE_TTL_MS = 5 * 60 * 1000
 export const TOKEN_STALE_MS = 15 * 60 * 1000
-export const TODAY_CACHE_TTL_MS = 60 * 1000
+export const TODAY_CACHE_TTL_MS = 5 * 60 * 1000
+export const ACCOUNT_CACHE_TTL_MS = 5 * 60 * 1000
 export const PAST_DAY_CACHE_TTL_MS = 24 * 60 * 60 * 1000
+export const CONSOLE_MIN_INTERVAL_MS = 500
+export const RATE_LIMIT_COOLDOWN_MS = 60 * 1000
+export const MIN_FORCE_SYNC_INTERVAL_MS = 30 * 1000
 export const DEFAULT_OPTIONS = Object.freeze({
   port: DEFAULT_PORT,
   retentionDays: DEFAULT_RETENTION_DAYS,

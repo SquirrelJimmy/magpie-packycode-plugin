@@ -395,22 +395,30 @@ test("createLedger refreshes balances, applies TTLs, replaces forced buckets, pr
   state.balance = 13
   clock += 1000
   const second = await ledger.overview({ rangeDays: 1 })
-  assert.equal(state.selfCalls, 2)
+  assert.equal(state.selfCalls, 1)
   assert.equal(state.logCalls, 1)
-  assert.equal(second.account.balanceUsd, 13)
+  assert.equal(second.account.balanceUsd, 12.5)
 
   const forced = await ledger.overview({ rangeDays: 1, force: true })
   assert.equal(state.logCalls, 2)
+  assert.equal(state.selfCalls, 2)
+  assert.equal(forced.account.balanceUsd, 13)
   assert.equal(forced.totals.calls, 1)
 
   clock += 61_000
   await ledger.overview({ rangeDays: 1 })
+  assert.equal(state.logCalls, 2)
+  assert.equal(state.selfCalls, 2)
+
+  clock += 5 * 60 * 1000
+  await ledger.overview({ rangeDays: 1 })
   assert.equal(state.logCalls, 3)
-  assert.equal(state.selfCalls, 4)
+  assert.equal(state.selfCalls, 3)
 
   state.failLogs = true
   const degraded = await ledger.overview({ rangeDays: 1, force: true })
   assert.equal(state.logCalls, 4)
+  assert.equal(state.selfCalls, 4)
   assert.equal(degraded.partial, true)
   assert.equal(degraded.totals.calls, 1)
   assert.equal(degraded.byModel[0].model, "claude-model")
@@ -433,7 +441,7 @@ test("createLedger refreshes balances, applies TTLs, replaces forced buckets, pr
   assert.equal(week.partial, false)
 
   state.failSelf = true
-  clock += 1000
+  clock += 5 * 60 * 1000 + 1000
   const stale = await ledger.overview({ rangeDays: 1 })
   assert.equal(stale.accountStale, true)
   assert.equal(stale.partial, true)
@@ -483,4 +491,103 @@ test("createLedger coalesces concurrent same-range overview calls", async (t) =>
   assert.equal(right.account.balanceUsd, 5)
   ledger.abort()
   await ledger.flush()
+})
+
+test("createLedger persists a 429 cooldown across restarts, serves cached data and resumes after expiry", async (t) => {
+  const dir = await makeTempDir(t)
+  const store = createStore(dir)
+  const account = await store.saveAccount({ consoleBase: "https://console.test", userId: "42", systemToken: "ledger-system-token-xyz" })
+  const state = { selfCalls: 0, logCalls: 0, selfMode: "ok", balance: 12.5 }
+  const client = {
+    async getSelf() {
+      state.selfCalls += 1
+      if (state.selfMode === "rate") {
+        throw new PackyError("HTTP 429", { kind: "rate_limit", status: 429, retryAfterMs: 1000 })
+      }
+      return { group: "default", balanceUsd: state.balance, usedUsd: 3.5, requestCount: 7 }
+    },
+    async listLogs({ start, page }) {
+      state.logCalls += 1
+      if (page > 1) return { items: [], total: 1 }
+      const date = new Date(start * 1000).toISOString().slice(0, 10)
+      return {
+        items: [{
+          id: `${date}-${start}-1`,
+          created_at: start + 10,
+          type: 2,
+          model_name: "claude-model",
+          token_name: "dev",
+          quota: 500000,
+          prompt_tokens: 100,
+          completion_tokens: 50,
+        }],
+        total: 1,
+      }
+    },
+  }
+  let clock = Date.parse("2026-01-05T10:00:00Z")
+  const ledgerOptions = {
+    store,
+    account,
+    timezone: "UTC",
+    now: () => clock,
+    client,
+    concurrency: 1,
+    todayTtlMs: 60_000,
+    pastTtlMs: 60_000,
+    accountTtlMs: 60_000,
+    minForceIntervalMs: 0,
+    rateLimitCooldownMs: 60_000,
+  }
+  const ledger = createLedger(ledgerOptions)
+  const first = await ledger.overview({ rangeDays: 1 })
+  assert.equal(first.partial, false)
+  assert.equal(first.totals.calls, 1)
+  assert.equal(first.account.balanceUsd, 12.5)
+  assert.equal(state.selfCalls, 1)
+  assert.equal(state.logCalls, 1)
+
+  clock += 61_000
+  state.selfMode = "rate"
+  const limited = await ledger.overview({ rangeDays: 1, force: true })
+  assert.equal(state.selfCalls, 2)
+  assert.equal(state.logCalls, 1)
+  assert.equal(limited.partial, true)
+  assert.equal(limited.accountStale, true)
+  assert.equal(limited.account.balanceUsd, 12.5)
+  assert.equal(limited.totals.calls, 1)
+  assert.equal(limited.updatedAt, first.updatedAt)
+  assert.ok(limited.warnings.some((warning) => warning.scope === "account" && /HTTP 429/.test(warning.message)))
+  assert.ok(limited.warnings.some((warning) => warning.scope === "logs" && /HTTP 429/.test(warning.message)))
+  const cached = await store.loadCache(account.fingerprint, "UTC")
+  assert.ok(cached.rateLimitedUntil > clock)
+  ledger.abort()
+  await ledger.flush()
+
+  const reopened = createLedger(ledgerOptions)
+  const fromDisk = await reopened.overview({ rangeDays: 1, cacheOnly: true })
+  assert.equal(state.selfCalls, 2)
+  assert.equal(state.logCalls, 1)
+  assert.equal(fromDisk.account.balanceUsd, 12.5)
+  assert.equal(fromDisk.totals.calls, 1)
+  assert.ok(fromDisk.warnings.some((warning) => warning.scope === "sync" && /HTTP 429/.test(warning.message)))
+
+  const blocked = await reopened.overview({ rangeDays: 1, force: true })
+  assert.equal(state.selfCalls, 2)
+  assert.equal(state.logCalls, 1)
+  assert.equal(blocked.account.balanceUsd, 12.5)
+  assert.equal(blocked.totals.calls, 1)
+  assert.equal(blocked.partial, true)
+
+  clock += 60_000
+  state.selfMode = "ok"
+  state.balance = 13.5
+  const recovered = await reopened.overview({ rangeDays: 1, force: true })
+  assert.equal(state.selfCalls, 3)
+  assert.equal(state.logCalls, 2)
+  assert.equal(recovered.partial, false)
+  assert.equal(recovered.accountStale, false)
+  assert.equal(recovered.account.balanceUsd, 13.5)
+  reopened.abort()
+  await reopened.flush()
 })

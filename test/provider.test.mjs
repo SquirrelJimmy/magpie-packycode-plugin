@@ -257,9 +257,21 @@ test("usage card caches successes, serves stale data briefly and then reports on
   assert.match(missing.error, /尚未登录/)
 
   mode = "429-once"
-  const retried = await runtime.hooks.auth.usage(async () => ({ type: "api", key: "sk-retry-key" }))
-  assert.equal(retried.plan, "dev-key")
-  assert.deepEqual(sleeps, [1000])
+  const limited = await runtime.hooks.auth.usage(async () => ({ type: "api", key: "sk-retry-key" }))
+  assert.deepEqual(Object.keys(limited), ["error"])
+  assert.match(limited.error, /HTTP 429/)
+  assert.equal(fetches, 4)
+  assert.deepEqual(sleeps, [500])
+
+  const cooling = await runtime.hooks.auth.usage(async () => ({ type: "api", key: "sk-retry-key" }))
+  assert.deepEqual(Object.keys(cooling), ["error"])
+  assert.match(cooling.error, /HTTP 429/)
+  assert.equal(fetches, 4)
+  assert.deepEqual(sleeps, [500])
+
+  clock += 60_000
+  const recovered = await runtime.hooks.auth.usage(async () => ({ type: "api", key: "sk-retry-key" }))
+  assert.equal(recovered.plan, "dev-key")
   assert.equal(fetches, 5)
 })
 

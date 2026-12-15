@@ -1,6 +1,8 @@
 import {
+  CONSOLE_MIN_INTERVAL_MS,
   CONSOLE_TIMEOUT_MS,
   QUOTA_PER_USD,
+  RATE_LIMIT_COOLDOWN_MS,
   TOKEN_USAGE_TIMEOUT_MS,
   USER_AGENT,
   isAbortError,
@@ -13,7 +15,7 @@ export class PackyError extends Error {
     this.kind = kind
     this.status = status
     this.retryAfterMs = retryAfterMs
-    this.retryable = ["rate_limit", "server", "timeout", "network"].includes(kind)
+    this.retryable = ["server", "timeout", "network"].includes(kind)
   }
 }
 
@@ -40,6 +42,59 @@ export function sleep(ms, signal) {
     }, ms)
     signal?.addEventListener("abort", onAbort, { once: true })
   })
+}
+
+export function createRequestGate({
+  minIntervalMs = CONSOLE_MIN_INTERVAL_MS,
+  rateLimitCooldownMs = RATE_LIMIT_COOLDOWN_MS,
+  now = Date.now,
+  sleepImpl = sleep,
+} = {}) {
+  let nextAllowedAt = 0
+  let cooldownUntil = 0
+  let chain = Promise.resolve()
+
+  function cooldownError(remainingMs) {
+    const seconds = Math.max(1, Math.ceil(remainingMs / 1000))
+    return new PackyError(`PackyCode 控制台请求过于频繁（HTTP 429），请在约 ${seconds} 秒后重试。`, {
+      kind: "rate_limit",
+      status: 429,
+      retryAfterMs: remainingMs,
+    })
+  }
+
+  function schedule(task, signal) {
+    if (signal?.aborted) return Promise.reject(abortError(signal))
+    const run = chain.then(async () => {
+      if (signal?.aborted) throw abortError(signal)
+      const current = now()
+      if (current < cooldownUntil) throw cooldownError(cooldownUntil - current)
+      const waitMs = nextAllowedAt - current
+      if (waitMs > 0) {
+        await sleepImpl(waitMs, signal)
+        if (signal?.aborted) throw abortError(signal)
+        if (now() < cooldownUntil) throw cooldownError(cooldownUntil - now())
+      }
+      try {
+        return await task()
+      } catch (error) {
+        if (error instanceof PackyError && error.kind === "rate_limit") {
+          const wait = Math.max(Number(error.retryAfterMs) || 0, rateLimitCooldownMs)
+          cooldownUntil = Math.max(cooldownUntil, now() + wait)
+        }
+        throw error
+      } finally {
+        nextAllowedAt = now() + Math.max(0, minIntervalMs)
+      }
+    })
+    chain = run.then(() => {}, () => {})
+    return run
+  }
+
+  return {
+    schedule,
+    cooldownUntil: () => cooldownUntil,
+  }
 }
 
 export function finiteNumber(value) {
@@ -197,25 +252,24 @@ export async function fetchJsonWithRetry({
   fetchImpl = fetch,
   sleepImpl = sleep,
   authMessage,
+  gate = null,
 }) {
   let attempt = 0
   while (true) {
     try {
-      const response = await readTextWithTimeout(
-        url,
-        { method: "GET", headers },
-        { timeoutMs, signal, fetchImpl },
-      )
-      return classifyResponse({ ...response, authMessage, nowMs })
+      const task = async () => {
+        const response = await readTextWithTimeout(
+          url,
+          { method: "GET", headers },
+          { timeoutMs, signal, fetchImpl },
+        )
+        return classifyResponse({ ...response, authMessage, nowMs })
+      }
+      return gate ? await gate.schedule(task, signal) : await task()
     } catch (error) {
       if (signal?.aborted) throw abortError(signal)
       if (!(error instanceof PackyError) || !error.retryable || attempt >= maxRetries) throw error
-      if (error.kind === "rate_limit" && error.retryAfterMs !== null && error.retryAfterMs > maxRetryAfterMs) {
-        throw error
-      }
-      let waitMs
-      if (error.kind === "rate_limit" && error.retryAfterMs !== null) waitMs = error.retryAfterMs
-      else waitMs = retryDelays[Math.min(attempt, retryDelays.length - 1)] ?? 0
+      let waitMs = retryDelays[Math.min(attempt, retryDelays.length - 1)] ?? 0
       waitMs = Math.max(0, Math.min(waitMs, maxRetryAfterMs))
       attempt += 1
       if (waitMs > 0) await sleepImpl(waitMs, signal)
@@ -243,9 +297,13 @@ export function createConsoleClient({
   fetchImpl = fetch,
   sleepImpl = sleep,
   timeoutMs = CONSOLE_TIMEOUT_MS,
-  maxRetries = 3,
+  maxRetries = 1,
   retryDelays = [500, 1500, 4000],
   maxRetryAfterMs = 30000,
+  now = Date.now,
+  gate = null,
+  minIntervalMs = CONSOLE_MIN_INTERVAL_MS,
+  rateLimitCooldownMs = RATE_LIMIT_COOLDOWN_MS,
 }) {
   const base = normalizedBase(consoleBase)
   const normalizedUserId = String(userId ?? "").trim()
@@ -262,6 +320,7 @@ export function createConsoleClient({
     "new-api-user": normalizedUserId,
     "user-agent": USER_AGENT,
   }
+  const requestGate = gate || createRequestGate({ minIntervalMs, rateLimitCooldownMs, now, sleepImpl })
 
   async function request(path, params = [], signal) {
     const url = new URL(`${base}${path}`)
@@ -276,6 +335,7 @@ export function createConsoleClient({
       signal,
       fetchImpl,
       sleepImpl,
+      gate: requestGate,
     })
   }
 
@@ -401,10 +461,15 @@ export async function fetchTokenUsage({
   retryDelays = [500],
   maxRetryAfterMs = 10000,
   signal,
+  now = Date.now,
+  gate = null,
+  minIntervalMs = CONSOLE_MIN_INTERVAL_MS,
+  rateLimitCooldownMs = RATE_LIMIT_COOLDOWN_MS,
 }) {
   const key = typeof apiKey === "string" ? apiKey.trim() : ""
   if (!key || /[\r\n]/.test(key)) throw new PackyError("PackyCode API Key 无效。", { kind: "config" })
   const base = normalizedBase(consoleBase)
+  const requestGate = gate || createRequestGate({ minIntervalMs, rateLimitCooldownMs, now, sleepImpl })
   const payload = await fetchJsonWithRetry({
     url: `${base}/api/usage/token/`,
     headers: {
@@ -420,6 +485,7 @@ export async function fetchTokenUsage({
     fetchImpl,
     sleepImpl,
     authMessage: "PackyCode API Key 无效或已过期，请重新登录该账号。",
+    gate: requestGate,
   })
   return parseTokenUsagePayload(payload)
 }

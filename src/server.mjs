@@ -12,6 +12,7 @@ import {
   PackyError,
   abortError,
   createConsoleClient,
+  createRequestGate,
   sleep,
 } from "./packy-client.mjs"
 import { createLedger } from "./ledger.mjs"
@@ -184,6 +185,7 @@ export function createUsageService({
   const timeZone = effectiveTimeZone(normalized.timezone)
   const pageToken = randomBytes(32).toString("hex")
   const lifecycle = new AbortController()
+  const requestGate = createRequestGate({ now, sleepImpl })
   let account = null
   let ledger = null
   let server = null
@@ -206,6 +208,7 @@ export function createUsageService({
       now,
       fetchImpl,
       sleepImpl,
+      gate: requestGate,
     })
   }
 
@@ -359,7 +362,7 @@ export function createUsageService({
       }
       const rangeDays = Number(rawRange)
       const activeLedger = await requireLedger()
-      const result = await activeLedger.overview({ rangeDays, force: false })
+      const result = await activeLedger.overview({ rangeDays, cacheOnly: true })
       sendJson(res, 200, { configured: true, ...result })
       return
     }
@@ -379,7 +382,7 @@ export function createUsageService({
       const force = body.force !== false
       const activeLedger = await requireLedger()
       const result = await activeLedger.overview({ rangeDays: body.rangeDays, force })
-      sendJson(res, 200, { configured: true, syncedAt: now(), ...result })
+      sendJson(res, 200, { configured: true, syncedAt: result.updatedAt ?? now(), ...result })
       return
     }
 
@@ -395,6 +398,8 @@ export function createUsageService({
             systemToken: candidate.systemToken,
             fetchImpl,
             sleepImpl,
+            now,
+            gate: requestGate,
           })
           await validationClient.getSelf(lifecycle.signal)
           const candidateFingerprint = accountFingerprint(candidate)
